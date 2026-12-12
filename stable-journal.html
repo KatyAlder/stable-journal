@@ -405,6 +405,14 @@ let lastModifiedTime = null;
 let accessToken = null, tokenExpiry = 0, tokenClient = null, tokenErrCb = null;
 let saveTimer = null, isSaving = false;
 let charts = [];
+let role = 'main';          // 'main' — ведуча журналу (повний доступ) | 'owner' — власниця коня (бачить лише спільний файл)
+let sharedFiles = {};       // horseId -> { fileId, modified, sig } — спільні файли коней (на боці ведучої)
+const SHARED_PTR_KEY = 'stable-journal-shared-file-v1';   // власниця: id файлу, який вона вибрала через Picker
+/* Для Google Picker (вибір спільного файлу власницею): API key з того ж Google Cloud проєкту,
+   з увімкненим Google Picker API, обмежений за HTTP referrer до адреси сайту. */
+const GOOGLE_API_KEY = '';
+const GOOGLE_PROJECT_NUMBER = (GOOGLE_CLIENT_ID || '').split('-')[0];
+const OWNER_VIEWS = ['tracker', 'journal', 'events', 'settings'];
 
 const ui = {
   view: 'tracker',
@@ -485,6 +493,7 @@ const EV_COLORS = {'вакцинація':'#D4E8FF','розчистка копи
 function normalizeData(d){
   if(!d.meta) d.meta = { updatedAt: Date.now(), deleted: {} };
   if(!d.meta.deleted) d.meta.deleted = {};
+  if(!d.meta.sharedDeleted) d.meta.sharedDeleted = {};
   if(!d.settings) d.settings = { places: [], eventCategories: [] };
   d.settings.eventCategories = (d.settings.eventCategories || []).map(c =>
     typeof c === 'string' ? { name: c, color: EV_COLORS[c] || '#E8C8B8' } : c);
@@ -516,10 +525,26 @@ function selectableHorses(){ return data.horses.filter(h => !h.archived); }
 // коні зі щоденниками — вгорі, клієнтські — внизу (порядок усередині груп зберігається)
 function journalFirst(list){ return [...list].sort((a,b) => (a.clientOnly ? 1 : 0) - (b.clientOnly ? 1 : 0)); }
 
-function markDeleted(id){ data.meta.deleted[id] = Date.now(); }
+/* мітки видалень: записи спільного коня йдуть у спільний файл (sharedDeleted), решта — в основний */
+const isOwnerRole = () => role === 'owner';
+function isSharedHorse(id){
+  if(isOwnerRole()) return true;
+  const h = horseById(id);
+  return !!(h && h.shared && h.shared.fileId);
+}
+function sharedHorses(){ return data.horses.filter(h => h.shared && h.shared.fileId); }
+function markDeleted(id){
+  const r = data.sessions.find(x => x.id === id) || data.events.find(x => x.id === id);
+  const key = (r && isSharedHorse(r.horseId)) ? 'sharedDeleted' : 'deleted';
+  if(!data.meta[key]) data.meta[key] = {};
+  data.meta[key][id] = Date.now();
+}
 function pruneDeleted(){
   const cutoff = Date.now() - 90*24*3600*1000;
-  for(const id in data.meta.deleted) if(data.meta.deleted[id] < cutoff) delete data.meta.deleted[id];
+  for(const k of ['deleted', 'sharedDeleted']){
+    const m = data.meta[k]; if(!m) continue;
+    for(const id in m) if(m[id] < cutoff) delete m[id];
+  }
 }
 
 function markDirty(){
@@ -670,9 +695,9 @@ async function driveFind(){
   return j.files && j.files[0] || null;
 }
 
-async function driveCreate(content){
+async function driveCreate(content, name){
   const boundary = 'b' + Date.now();
-  const meta = { name: DRIVE_FILE_NAME, mimeType: 'application/json' };
+  const meta = { name: name || DRIVE_FILE_NAME, mimeType: 'application/json' };
   const body = '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'
     + JSON.stringify(meta) + '\r\n--' + boundary + '\r\nContent-Type: application/json\r\n\r\n'
     + JSON.stringify(content) + '\r\n--' + boundary + '--';
@@ -701,7 +726,9 @@ async function driveUpload(id, content){
 
 function mergeData(local, remote){
   const out = JSON.parse(JSON.stringify(remote));
-  const deleted = Object.assign({}, remote.meta && remote.meta.deleted, local.meta && local.meta.deleted);
+  const unite = k => Object.assign({}, remote.meta && remote.meta[k], local.meta && local.meta[k]);
+  const deleted = unite('deleted'), sharedDeleted = unite('sharedDeleted');
+  const gone = Object.assign({}, deleted, sharedDeleted);
   for(const col of ['horses','workTypes','sessions','events','clients','plans','weather']){
     const map = new Map();
     for(const r of (remote[col] || [])) map.set(r.id, r);
@@ -709,13 +736,231 @@ function mergeData(local, remote){
       const ex = map.get(r.id);
       if(!ex || (r.updatedAt || 0) > (ex.updatedAt || 0)) map.set(r.id, r);
     }
-    for(const id of Object.keys(deleted)) map.delete(id);
+    for(const id of Object.keys(gone)) map.delete(id);
     out[col] = [...map.values()];
   }
   const lU = local.meta && local.meta.updatedAt || 0, rU = remote.meta && remote.meta.updatedAt || 0;
   out.settings = lU > rU ? local.settings : remote.settings;
-  out.meta = { updatedAt: Date.now(), deleted };
+  out.meta = { updatedAt: Date.now(), deleted, sharedDeleted };
   return out;
+}
+
+/* ---------------- спільні журнали коней ----------------
+   Дані одного коня (кінь, сесії, події) живуть в окремому файлі, спільному для ведучої й власниці.
+   У пам'яті все лежить в одному об'єкті data, на Drive — розділяється при збереженні. */
+function readSharedPointer(){ try{ return localStorage.getItem(SHARED_PTR_KEY) || null; }catch(e){ return null; } }
+function saveSharedPointer(id){ try{ localStorage.setItem(SHARED_PTR_KEY, id); }catch(e){} }
+function clearSharedPointer(){ try{ localStorage.removeItem(SHARED_PTR_KEY); }catch(e){} }
+
+/* основний файл: усе, крім записів коней зі спільним файлом */
+function mainPart(){
+  const shared = new Set(sharedHorses().map(h => h.id));
+  const out = Object.assign({}, data);
+  out.sessions = data.sessions.filter(s => !shared.has(s.horseId));
+  out.events = data.events.filter(e => !shared.has(e.horseId));
+  out.meta = { updatedAt: data.meta.updatedAt, deleted: data.meta.deleted };
+  return out;
+}
+
+/* вміст спільного файлу одного коня; довідники — копія для читання */
+function sharedPart(horseId){
+  const h = horseById(horseId);
+  return {
+    kind: 'stable-journal-shared', v: 1,
+    horse: { id: h.id, name: h.name, color: h.color, archived: !!h.archived, updatedAt: h.updatedAt || 0 },
+    workTypes: data.workTypes,
+    settings: { places: data.settings.places, eventCategories: data.settings.eventCategories, ownerName: data.settings.ownerName || '' },
+    sessions: data.sessions.filter(s => s.horseId === horseId),
+    events: data.events.filter(e => e.horseId === horseId),
+    meta: { updatedAt: Date.now(), deleted: Object.assign({}, data.meta.sharedDeleted) },
+  };
+}
+const sharedSig = d => JSON.stringify([d.horse, d.workTypes, d.settings, d.sessions, d.events, d.meta.deleted]);
+
+/* злити записи спільного файлу (сесії й події одного коня) у data */
+function mergeSharedIntoData(horseId, doc){
+  const sd = Object.assign({}, data.meta.sharedDeleted, doc.meta && doc.meta.deleted);
+  data.meta.sharedDeleted = sd;
+  for(const col of ['sessions', 'events']){
+    const map = new Map();
+    for(const r of data[col]) if(r.horseId === horseId) map.set(r.id, r);
+    for(const r of (doc[col] || [])){
+      const ex = map.get(r.id);
+      if(!ex || (r.updatedAt || 0) > (ex.updatedAt || 0)) map.set(r.id, r);
+    }
+    for(const id of Object.keys(sd)) map.delete(id);
+    data[col] = data[col].filter(r => r.horseId !== horseId).concat([...map.values()]);
+  }
+}
+
+/* ведуча: підтягнути спільний файл коня; true — якщо там були зміни */
+async function pullShared(horseId, force){
+  const h = horseById(horseId);
+  if(!h || !h.shared || !h.shared.fileId) return false;
+  const sf = sharedFiles[horseId] || (sharedFiles[horseId] = { fileId: h.shared.fileId, modified: null, sig: null });
+  const m = await driveMeta(sf.fileId);
+  if(!force && m.modifiedTime === sf.modified) return false;
+  const doc = await driveLoad(sf.fileId);
+  mergeSharedIntoData(horseId, doc);
+  sf.modified = m.modifiedTime;
+  return true;
+}
+/* ведуча: підтягнути + записати спільний файл; true — якщо підтягнуто чужі зміни */
+async function pushShared(horseId){
+  const sf = sharedFiles[horseId] || (sharedFiles[horseId] = { fileId: horseById(horseId).shared.fileId, modified: null, sig: null });
+  const pulled = await pullShared(horseId);
+  const doc = sharedPart(horseId), sig = sharedSig(doc);
+  if(sig !== sf.sig){
+    const r = await driveUpload(sf.fileId, doc);
+    sf.modified = r.modifiedTime; sf.sig = sig;
+  }
+  return pulled;
+}
+
+/* власниця: у файлі лише один кінь; довідники та сам кінь — з файлу, записи зливаються */
+function applyOwnerDoc(doc){
+  data.horses = [doc.horse];
+  data.workTypes = doc.workTypes || [];
+  const st = doc.settings || {};
+  data.settings.places = st.places || [];
+  data.settings.eventCategories = st.eventCategories || [];
+  data.settings.ownerName = st.ownerName || '';
+  mergeSharedIntoData(doc.horse.id, doc);
+}
+function ownerInit(doc){
+  data = normalizeData({
+    horses: [], workTypes: [], sessions: [], events: [], clients: [], plans: [], weather: [],
+    settings: { places: [], eventCategories: [], clientNames: [], archivedClients: [] },
+    meta: { updatedAt: Date.now(), deleted: {}, sharedDeleted: {} },
+  });
+  applyOwnerDoc(doc);
+}
+async function connectOwner(id){
+  const m = await driveMeta(id);
+  const doc = await driveLoad(id);
+  if(!doc || doc.kind !== 'stable-journal-shared' || !doc.horse) throw new Error('Це не спільний журнал коня');
+  role = 'owner'; fileId = id; lastModifiedTime = m.modifiedTime; sharedFiles = {};
+  ownerInit(doc);
+  ui.horseId = doc.horse.id;
+}
+
+/* Google Picker: власниця один раз вибирає файл, яким із нею поділилися (доступ drive.file бачить лише вибрані файли) */
+function loadPicker(){
+  return new Promise((resolve, reject) => {
+    if(window.google && google.picker) return resolve();
+    const go = () => gapi.load('picker', { callback: resolve, onerror: () => reject(new Error('Не вдалося завантажити Google Picker')) });
+    if(window.gapi && gapi.load) return go();
+    const s = document.createElement('script');
+    s.src = 'https://apis.google.com/js/api.js'; s.onload = go;
+    s.onerror = () => reject(new Error('Не вдалося завантажити Google Picker'));
+    document.head.appendChild(s);
+  });
+}
+async function pickSharedFile(){
+  if(!GOOGLE_API_KEY) throw new Error('Для вибору спільного журналу потрібен API-ключ Google Picker (константа GOOGLE_API_KEY у коді).');
+  await loadPicker();
+  const tok = await ensureToken();
+  return new Promise(resolve => {
+    const view = new google.picker.DocsView().setIncludeFolders(false).setOwnedByMe(false).setMimeTypes('application/json');
+    new google.picker.PickerBuilder().addView(view).setOAuthToken(tok).setDeveloperKey(GOOGLE_API_KEY)
+      .setAppId(GOOGLE_PROJECT_NUMBER).setLocale('uk')
+      .setCallback(d => {
+        if(d.action === google.picker.Action.PICKED) resolve(d.docs[0].id);
+        else if(d.action === google.picker.Action.CANCEL) resolve(null);
+      }).build().setVisible(true);
+  });
+}
+function chooseRole(){
+  return new Promise(resolve => {
+    const m = showModal('<h2>Який це журнал?</h2><p>На цьому Google-акаунті ще немає власного журналу «Стайня».</p>' +
+      '<p><b>Власниця коня</b> — відкрийте журнал, яким із вами поділилися.<br><b>Ведете свій журнал</b> — створимо новий.</p>' +
+      '<div class="modal-foot"><button class="btn sec" id="rNo">Скасувати</button><button class="btn sec" id="rMain">Створити свій журнал</button>' +
+      '<button class="btn" id="rOwn">Відкрити спільний журнал коня</button></div>');
+    const done = v => { closeModal(); resolve(v); };
+    m.parentElement.onclick = e => { if(e.target === m.parentElement) done({ role: 'cancel' }); };
+    m.querySelector('#rNo').onclick = () => done({ role: 'cancel' });
+    m.querySelector('#rMain').onclick = () => done({ role: 'main' });
+    m.querySelector('#rOwn').onclick = async () => {
+      try{ const id = await pickSharedFile(); if(id) done({ role: 'owner', id }); }
+      catch(e){ toast((e && e.message) || 'Не вдалося відкрити вибір файлу', 'error'); }
+    };
+  });
+}
+
+/* ведуча: створити спільний файл коня й видати доступ на пошту власниці */
+function askModal(title, text, yesLabel, onYes){
+  const m = showModal('<h2>' + esc(title) + '</h2><p>' + esc(text) + '</p>' +
+    '<div class="modal-foot"><button class="btn sec" id="aNo">Скасувати</button><button class="btn" id="aYes">' + esc(yesLabel) + '</button></div>');
+  m.querySelector('#aNo').onclick = closeModal;
+  m.querySelector('#aYes').onclick = () => { closeModal(); onYes(); };
+}
+const appUrl = () => location.href.split(/[?#]/)[0];
+
+async function grantAccess(horseId){
+  const h = horseById(horseId), sh = h.shared;
+  const msg = 'Спільний журнал коня «' + h.name + '». Відкрийте ' + appUrl() + ', увійдіть через Google і оберіть файл «' + (sh.name || '') + '».';
+  await dFetch('https://www.googleapis.com/drive/v3/files/' + sh.fileId + '/permissions?sendNotificationEmail=true&emailMessage=' + encodeURIComponent(msg), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'user', role: 'writer', emailAddress: sh.email }),
+  });
+  sh.granted = true; h.updatedAt = Date.now(); markDirty();
+}
+async function shareHorse(horseId, email){
+  const h = horseById(horseId);
+  if(mode !== 'drive' || role !== 'main') return toast('Спершу увійдіть через Google', 'error');
+  try{
+    setSync('saving', 'створюю спільний журнал…');
+    const name = 'stable-journal-' + h.name.replace(/[\\/:*?"<>|]/g, '').trim() + '.json';
+    const doc = sharedPart(horseId);
+    const created = await driveCreate(doc, name);
+    h.shared = { fileId: created.id, name, email, granted: false, sharedAt: Date.now() }; h.updatedAt = Date.now();
+    sharedFiles[horseId] = { fileId: created.id, modified: created.modifiedTime, sig: sharedSig(doc) };
+    markDirty();                       // зберегти основний файл одразу: записи коня тепер живуть лише в спільному
+    await grantAccess(horseId);
+    toast('Журнал «' + h.name + '» створено, запрошення надіслано на ' + email, 'ok');
+  } catch(e){
+    if(e instanceof AuthExpiredError){ handleAuthExpired(); return; }
+    console.error(e);
+    toast('Журнал створено, але доступ не видано. Натисніть «Видати доступ».', 'error');
+  }
+  render();
+}
+async function stopSharing(horseId){
+  const h = horseById(horseId), sh = h.shared;
+  if(!sh) return;
+  let revoked = true;
+  try{ await pullShared(horseId, true); }catch(e){ if(e instanceof AuthExpiredError){ handleAuthExpired(); return; } }
+  try{
+    const r = await dFetch('https://www.googleapis.com/drive/v3/files/' + sh.fileId + '/permissions?fields=permissions(id,emailAddress,role)');
+    const j = await r.json();
+    for(const p of (j.permissions || [])){
+      if(p.role === 'owner') continue;
+      if(sh.email && (p.emailAddress || '').toLowerCase() !== sh.email.toLowerCase()) continue;
+      await dFetch('https://www.googleapis.com/drive/v3/files/' + sh.fileId + '/permissions/' + p.id, { method: 'DELETE' });
+    }
+  } catch(e){ if(e instanceof AuthExpiredError){ handleAuthExpired(); return; } revoked = false; console.error(e); }
+  h.shared = null; h.updatedAt = Date.now(); delete sharedFiles[horseId];
+  markDirty(); render();
+  toast(revoked ? 'Спільний доступ припинено, записи повернуто в основний журнал' : 'Записи повернуто в основний журнал, але доступ у Drive зніміть вручну', revoked ? 'ok' : 'error');
+}
+
+/* підтягувати чужі зміни, коли повертаєшся на вкладку, і раз на хвилину */
+async function refreshRemote(manual){
+  if(mode !== 'drive' || isSaving) return;
+  if(!manual && $('#modal-root').innerHTML) return;
+  try{
+    let changed = false;
+    if(role === 'owner'){
+      const m = await driveMeta(fileId);
+      if(manual || m.modifiedTime !== lastModifiedTime){ applyOwnerDoc(await driveLoad(fileId)); lastModifiedTime = m.modifiedTime; changed = true; }
+    } else {
+      for(const h of sharedHorses()) if(await pullShared(h.id, manual)) changed = true;
+    }
+    if(changed) render();
+  } catch(e){
+    if(e instanceof AuthExpiredError) handleAuthExpired();
+    else console.warn('refresh:', e);
+  }
 }
 
 /* спільне ядро: здобути токен (за потреби) + знайти/злити/створити файл Drive.
@@ -725,17 +970,36 @@ async function connectDrive(silent){
   if(!(accessToken && Date.now() < tokenExpiry)){
     await getToken();                 // п.3 — одна спроба prompt:''; кине помилку, якщо тихо не вийшло
   }
-  const f = await driveFind();
-  const localHasChanges = data.sessions.length || data.events.length || data.clients.length;
-  if(f){
-    fileId = f.id;
-    const remote = await driveLoad(fileId);
-    data = normalizeData(localHasChanges ? mergeData(data, remote) : remote);
-    lastModifiedTime = f.modifiedTime;
-    if(localHasChanges){ const u = await driveUpload(fileId, data); lastModifiedTime = u.modifiedTime; }
+  let ptr = readSharedPointer(), f = null;
+  if(!ptr){
+    f = await driveFind();
+    if(!f){
+      const ch = await chooseRole();
+      if(ch.role === 'cancel'){ const e = new Error('Скасовано'); e.name = 'CancelledError'; throw e; }
+      if(ch.role === 'owner') ptr = ch.id;
+    }
+  }
+  if(ptr){
+    try{ await connectOwner(ptr); }
+    catch(e){ if(!(e instanceof AuthExpiredError)) clearSharedPointer(); throw e; }
+    saveSharedPointer(ptr);
   } else {
-    const created = await driveCreate(data);
-    fileId = created.id; lastModifiedTime = created.modifiedTime;
+    role = 'main'; sharedFiles = {};
+    const localHasChanges = data.sessions.length || data.events.length || data.clients.length;
+    if(f){
+      fileId = f.id;
+      const remote = await driveLoad(fileId);
+      data = normalizeData(localHasChanges ? mergeData(data, remote) : remote);
+      lastModifiedTime = f.modifiedTime;
+    } else {
+      const created = await driveCreate(mainPart());
+      fileId = created.id; lastModifiedTime = created.modifiedTime;
+    }
+    for(const h of sharedHorses()){
+      try{ await pullShared(h.id, true); }
+      catch(e){ if(e instanceof AuthExpiredError) throw e; console.warn('спільний журнал:', e); toast('Не вдалося відкрити спільний журнал «' + h.name + '»', 'error'); }
+    }
+    if(f && localHasChanges){ const u = await driveUpload(fileId, mainPart()); lastModifiedTime = u.modifiedTime; }
   }
   mode = 'drive';
   if(!activeHorses().find(h => h.id === ui.horseId)) ui.horseId = (activeHorses()[0] || {}).id || null;
@@ -743,8 +1007,10 @@ async function connectDrive(silent){
   saveAuthState();                    // п.1 — фіксуємо «увійшов»
   setSync('ok','збережено');
   render();
-  try{ awayBackfill(); } catch(e){ console.error('away backfill:', e); }
-  try{ planBackfill(); } catch(e){ console.error('plan backfill:', e); }
+  if(role === 'main'){
+    try{ awayBackfill(); } catch(e){ console.error('away backfill:', e); }
+    try{ planBackfill(); } catch(e){ console.error('plan backfill:', e); }
+  }
 }
 
 async function signIn(){
@@ -753,6 +1019,7 @@ async function signIn(){
     toast('Дані синхронізовано з Google Drive', 'ok');
   } catch(e){
     if(e instanceof AuthExpiredError){ handleAuthExpired(); return; }
+    if(e && e.name === 'CancelledError'){ setSync('local','локально'); return; }
     console.error(e);
     setSync('error','помилка');
     toast('Не вдалося увійти. Перевірте Client ID і дозволений origin.', 'error');
@@ -766,6 +1033,7 @@ async function bootstrapDrive(){
     return;
   } catch(e){
     if(e instanceof AuthExpiredError){ handleAuthExpired(); return; }
+    if(e && e.name === 'CancelledError'){ clearAuthState(); showSignInButton(); setSync('local','локально'); return; }
     // можливо, кешований токен уже недійсний — одна тиха спроба оновити
     invalidateAccessToken();
     try{
@@ -786,25 +1054,44 @@ async function bootstrapDrive(){
 function signOut(){
   if(accessToken && gisReady()) google.accounts.oauth2.revoke(accessToken, () => {});
   accessToken = null; tokenExpiry = 0; mode = 'local'; fileId = null;
-  clearAuthState();
+  clearAuthState(); clearSharedPointer(); sharedFiles = {};
+  if(role === 'owner'){                 // чужий журнал не лишаємо на екрані після виходу
+    role = 'main'; ui.view = 'tracker'; ui.notesOpen = false;
+    data = normalizeData(defaultData()); ui.horseId = data.horses[0].id; render();
+  }
   showSignInButton();
   setSync('local','локально');
   toast('Ви вийшли. Зміни далі — лише локально.');
 }
 
+let resave = false;
 async function syncSave(){
-  if(mode !== 'drive' || isSaving) return;
+  if(mode !== 'drive') return;
+  if(isSaving){ resave = true; return; }
   isSaving = true;
   try{
     setSync('saving','зберігаю…');
-    const meta = await driveMeta(fileId);
-    if(meta.modifiedTime !== lastModifiedTime){
-      const remote = await driveLoad(fileId);
-      data = normalizeData(mergeData(data, remote));
-      render();
+    let changed = false, sharedFail = null;
+    if(role === 'owner'){
+      const meta = await driveMeta(fileId);
+      if(meta.modifiedTime !== lastModifiedTime){ applyOwnerDoc(await driveLoad(fileId)); changed = true; }
+      const r = await driveUpload(fileId, sharedPart(data.horses[0].id));
+      lastModifiedTime = r.modifiedTime;
+    } else {
+      const meta = await driveMeta(fileId);
+      if(meta.modifiedTime !== lastModifiedTime){
+        const remote = await driveLoad(fileId);
+        data = normalizeData(mergeData(data, remote)); changed = true;
+      }
+      for(const h of sharedHorses()){
+        try{ if(await pushShared(h.id)) changed = true; }
+        catch(e){ if(e instanceof AuthExpiredError) throw e; console.error('спільний журнал:', e); sharedFail = e; }
+      }
+      const r = await driveUpload(fileId, mainPart());
+      lastModifiedTime = r.modifiedTime;
     }
-    const r = await driveUpload(fileId, data);
-    lastModifiedTime = r.modifiedTime;
+    if(changed) render();
+    if(sharedFail) throw sharedFail;
     setSync('ok','збережено');
   } catch(e){
     if(e instanceof AuthExpiredError){ handleAuthExpired(); return; }
@@ -813,7 +1100,10 @@ async function syncSave(){
     toast('Помилка синхронізації. Повторю за 10 с.', 'error');
     clearTimeout(saveTimer);
     saveTimer = setTimeout(syncSave, 10000);
-  } finally { isSaving = false; }
+  } finally {
+    isSaving = false;
+    if(resave){ resave = false; clearTimeout(saveTimer); saveTimer = setTimeout(syncSave, 300); }
+  }
 }
 
 window.addEventListener('beforeunload', e => {
@@ -837,15 +1127,16 @@ const NAV = [
   ['clients','Клієнти'], ['stats','Статистика'], ['settings','Налаштування'],
 ];
 
+const navItems = () => role === 'owner' ? NAV.filter(([k]) => OWNER_VIEWS.includes(k)) : NAV;
 // скорочені підписи для нижньої панелі на телефоні (8 пунктів інакше накладаються)
 const NAV_SHORT = { journal:'Щоденник', stats:'Статист.', settings:'Налашт.' };
 function renderNav(){
   const notesTop = '<button class="nav-btn notes-toggle' + (ui.notesOpen?' active':'') + '" data-notes-toggle>' + IC.note + 'Нотатка</button>';
   const notesBot = '<button class="' + (ui.notesOpen?'active':'') + '" data-notes-toggle>' + IC.note + 'Нотатка</button>';
-  $('#topnav').innerHTML = NAV.map(([k,n]) =>
-    '<button class="nav-btn' + (ui.view===k?' active':'') + '" data-v="' + k + '">' + n + '</button>').join('') + notesTop;
-  $('#bottomnav').innerHTML = NAV.map(([k,n]) =>
-    '<button class="' + (ui.view===k?'active':'') + '" data-v="' + k + '">' + SVGI[k] + (NAV_SHORT[k] || n) + '</button>').join('') + notesBot;
+  $('#topnav').innerHTML = navItems().map(([k,n]) =>
+    '<button class="nav-btn' + (ui.view===k?' active':'') + '" data-v="' + k + '">' + n + '</button>').join('') + (role === 'owner' ? '' : notesTop);
+  $('#bottomnav').innerHTML = navItems().map(([k,n]) =>
+    '<button class="' + (ui.view===k?'active':'') + '" data-v="' + k + '">' + SVGI[k] + (NAV_SHORT[k] || n) + '</button>').join('') + (role === 'owner' ? '' : notesBot);
   document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => { ui.view = b.dataset.v; render(); });
   document.querySelectorAll('[data-notes-toggle]').forEach(b => b.onclick = () => { ui.notesOpen = !ui.notesOpen; renderNav(); renderNotes(); });
 }
@@ -860,6 +1151,7 @@ function renderHorseSwitch(){
 
 function render(){
   charts.forEach(c => c.destroy()); charts = [];
+  if(role === 'owner'){ if(!OWNER_VIEWS.includes(ui.view)) ui.view = 'tracker'; ui.notesOpen = false; }
   renderNav(); renderHorseSwitch();
   const v = $('#view');
   if(ui.view==='tracker') v.innerHTML = viewTracker();
@@ -901,6 +1193,9 @@ function eventsOnDay(horseId, iso){ return eventsOf(horseId).filter(e => e.date 
 
 /* записи, внесені власницею коня (by:'owner'), не рахуються в моїх сесіях і малюються контуром */
 const isOwnerRec = r => !!r && r.by === 'owner';
+// «мій» запис у поточній ролі: для власниці — її записи, для ведучої — усі, крім власницьких
+const isMineHere = r => role === 'owner' ? isOwnerRec(r) : !isOwnerRec(r);
+const newBy = () => role === 'owner' ? 'owner' : 'me';
 const ownerName = () => ((data.settings && data.settings.ownerName) || '').trim();
 function darken(hex, f){
   const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
@@ -913,7 +1208,8 @@ function byBadge(r){
   return isOwnerRec(r) ? ' <span class="by-badge" style="--own:' + (r.workTypeId ? ownColor(r) : '#999999') + '">внесла: ' + esc(ownerName() || 'власниця') + '</span>' : '';
 }
 function byField(r, idPrefix){
-  // галочка показується, якщо вказано ім'я власниці або запис уже її
+  // галочка — лише для ведучої, якщо вказано ім'я власниці або запис уже її
+  if(role === 'owner') return '';
   if(!ownerName() && !isOwnerRec(r)) return '';
   return '<div class="field"><label style="display:flex;gap:8px;align-items:center;cursor:pointer;font-size:14px;color:var(--text);">' +
     '<input type="checkbox" id="' + idPrefix + 'Owner"' + (isOwnerRec(r) ? ' checked' : '') + ' style="width:16px;height:16px;accent-color:var(--primary);">' +
@@ -963,7 +1259,7 @@ function viewTracker(){
       html += '<div class="mlabel"><span class="mfull">' + MONTHS[m] + '</span><span class="mabbr">' + MONTHS_AB[m] + '</span></div>';
       const dim = daysInMonth(y, m);
       const ym = y + '-' + String(m+1).padStart(2,'0');
-      const workN = sessionsOf(ui.horseId).filter(s => s.date.slice(0,7) === ym && !isOwnerRec(s) && !(wt(s.workTypeId) || {}).rest).length;
+      const workN = sessionsOf(ui.horseId).filter(s => s.date.slice(0,7) === ym && (role === 'owner' || !isOwnerRec(s)) && !(wt(s.workTypeId) || {}).rest).length;
       const isCur = y === curY && m === curM;
       // «лишилось» — порожні пікселі від сьогодні до кінця поточного місяця (відпочинок, проставлений наперед, не рахується)
       let leftN = null;
@@ -1055,7 +1351,7 @@ function closeCtx(){ const c = $('#ctx'); if(c) c.remove(); }
 let hoverDay = null;
 
 function quickToggle(iso, w){
-  const existing = sessionsOnDay(ui.horseId, iso).find(s => s.workTypeId === w.id && !isOwnerRec(s));
+  const existing = sessionsOnDay(ui.horseId, iso).find(s => s.workTypeId === w.id && isMineHere(s));
   if(existing){
     const bare = !existing.notes && !existing.duration && !existing.quality && !existing.intensity && !existing.place;
     if(bare){
@@ -1069,7 +1365,7 @@ function quickToggle(iso, w){
   }
   data.sessions.push({
     id: uid(), horseId: ui.horseId, date: iso, workTypeId: w.id,
-    place: '', duration: null, quality: null, intensity: null, notes: '',
+    place: '', duration: null, quality: null, intensity: null, notes: '', by: newBy(),
     createdAt: Date.now(), updatedAt: Date.now(),
   });
   markDirty(); render(); toast(fmtDateShort(iso) + ' — ' + w.name, 'ok');
@@ -1172,7 +1468,7 @@ function sessionForm(id, presetDate){
     '<div class="field"><label>Місце</label><select id="fPlace">' +
       '<option value="">—</option>' +
       places.map(p => '<option' + (s && s.place===p?' selected':'') + '>' + esc(p) + '</option>').join('') +
-      '<option value="__new__">+ нове місце…</option></select></div>' +
+      (role === 'owner' ? '' : '<option value="__new__">+ нове місце…</option>') + '</select></div>' +
     '<div class="field" id="fNewPlaceWrap" style="display:none;"><label>Назва нового місця</label><input type="text" id="fNewPlace"></div>' +
     '<div class="field"><label>Тривалість, хв (необов\'язково)</label><input type="number" id="fDur" min="1" max="600" value="' + (s && s.duration || '') + '"></div>' +
     '<div class="field"><label>Якість роботи (необов\'язково — клік повторно знімає)</label>' + scaleHTML('fQ', s && s.quality) + '</div>' +
@@ -1208,7 +1504,7 @@ function sessionForm(id, presetDate){
       duration: Number(m.querySelector('#fDur').value) || null,
       quality: getQ(), intensity: getI(),
       notes: m.querySelector('#fNotes').value.trim(),
-      by: (m.querySelector('#fOwner') ? m.querySelector('#fOwner').checked : isOwnerRec(s)) ? 'owner' : 'me',
+      by: role === 'owner' ? ((s && s.by) || 'owner') : ((m.querySelector('#fOwner') ? m.querySelector('#fOwner').checked : isOwnerRec(s)) ? 'owner' : 'me'),
       createdAt: s ? (s.createdAt || Date.now()) : Date.now(),
       updatedAt: Date.now(),
     };
@@ -1238,7 +1534,7 @@ function eventForm(id, presetDate){
       horseId: ev ? ev.horseId : ui.horseId,
       date, category: m.querySelector('#eCat').value,
       notes: m.querySelector('#eNotes').value.trim(),
-      by: (m.querySelector('#eOwner') ? m.querySelector('#eOwner').checked : isOwnerRec(ev)) ? 'owner' : 'me',
+      by: role === 'owner' ? ((ev && ev.by) || 'owner') : ((m.querySelector('#eOwner') ? m.querySelector('#eOwner').checked : isOwnerRec(ev)) ? 'owner' : 'me'),
       updatedAt: Date.now(),
     };
     if(ev) Object.assign(ev, rec); else data.events.push(rec);
@@ -1774,7 +2070,54 @@ function nameColorForm(title, initial, onSave, opts){
   };
 }
 
+function viewOwnerSettings(){
+  const h = horse() || data.horses[0] || {};
+  return '<div class="card"><h2>Спільний журнал</h2><p>Кінь: <b>' + esc(h.name || '') + '</b>. ' + (ownerName() ? 'Ви: ' + esc(ownerName()) + '. ' : '') +
+    'Усі записи тут спільні: їх бачить і може змінювати людина, яка працює з вашим конем. Записи, які вносите ви, позначаються «внесла: …» і квадратиком з обведенням.</p>' +
+    '<div class="row" style="margin-top:10px;"><button class="btn sec" id="ownRefresh">Оновити зараз</button></div></div>';
+}
+
+function shareCardHTML(){
+  const rows = data.horses.filter(h => !h.clientOnly && !h.archived).map(h => {
+    const dot = '<span class="dot" style="background:' + esc(h.color) + '"></span><span class="nm">' + esc(h.name) + '</span>';
+    if(h.shared && h.shared.fileId){
+      return '<div class="set-item">' + dot + '<span class="tag">спільний з ' + esc(h.shared.email || '') + (h.shared.granted === false ? ' — доступ не видано' : '') + '</span>' +
+        '<span class="acts">' + (h.shared.granted === false ? '<button class="btn small" data-shgrant="' + h.id + '">Видати доступ</button>' : '') +
+        '<button class="btn small sec" data-shstop="' + h.id + '">Припинити</button></span></div>';
+    }
+    return '<div class="set-item" style="flex-wrap:wrap;">' + dot + '<span class="acts" style="flex:1;min-width:230px;">' +
+      '<input type="email" data-shmail="' + h.id + '" placeholder="Google-пошта власниці" style="border:1.5px solid var(--border);border-radius:9px;padding:6px 10px;flex:1;background:#fff;min-width:0;">' +
+      '<button class="btn small sec" data-shgo="' + h.id + '">Поділитися</button></span></div>';
+  }).join('');
+  return '<div class="card"><h2>Спільний журнал коня</h2>' +
+    (mode === 'drive' ? rows : '<p class="muted">Увійдіть через Google, щоб поділитися журналом коня.</p>') +
+    '<p class="muted" style="margin-top:8px;">Записи коня (тренування й події) переходять в окремий файл на вашому Drive, до якого отримує доступ лише власниця. ' +
+    'Клієнти, інші коні, плани й налаштування лишаються лише у вас. Власниця заходить за цим посиланням зі своїм Google-акаунтом: <b style="word-break:break-all;">' + esc(appUrl()) + '</b></p>' +
+    (GOOGLE_API_KEY ? '' : '<p class="muted" style="color:var(--danger,#b5533c);">Не задано GOOGLE_API_KEY: власниця не зможе вибрати файл через Google Picker.</p>') + '</div>';
+}
+
+function bindShare(){
+  document.querySelectorAll('[data-shgo]').forEach(b => b.onclick = () => {
+    const id = b.dataset.shgo, h = horseById(id);
+    const email = (document.querySelector('[data-shmail="' + id + '"]').value || '').trim();
+    if(!/^\S+@\S+\.\S+$/.test(email)) return toast('Вкажіть пошту власниці', 'error');
+    askModal('Поділитися журналом «' + h.name + '»?',
+      'Записи коня перейдуть в окремий файл, до якого отримає доступ ' + email + ' (на цю пошту піде запрошення від Google). Власниця побачить і зможе змінювати лише записи цього коня.',
+      'Поділитися', () => shareHorse(id, email));
+  });
+  document.querySelectorAll('[data-shgrant]').forEach(b => b.onclick = async () => {
+    try{ await grantAccess(b.dataset.shgrant); toast('Доступ видано', 'ok'); }
+    catch(e){ if(e instanceof AuthExpiredError) return handleAuthExpired(); toast('Не вдалося видати доступ', 'error'); }
+    render();
+  });
+  document.querySelectorAll('[data-shstop]').forEach(b => b.onclick = () => {
+    const h = horseById(b.dataset.shstop);
+    askModal('Припинити спільний доступ?', 'Записи «' + h.name + '» повернуться в ваш основний журнал, а власниця втратить доступ до файлу.', 'Припинити', () => stopSharing(h.id));
+  });
+}
+
 function viewSettings(){
+  if(role === 'owner') return viewOwnerSettings();
   const driveInfo = GOOGLE_CLIENT_ID
     ? (mode === 'drive' ? 'Синхронізація з Google Drive активна (файл ' + DRIVE_FILE_NAME + ').' : 'Client ID налаштовано. Увійдіть через Google, щоб синхронізувати дані.')
     : 'Client ID не вказано — додаток працює локально. Дані живуть лише до закриття вкладки, тож користуйтеся експортом JSON. Інструкція з підключення Drive — у файлі поруч із додатком.';
@@ -1796,6 +2139,8 @@ function viewSettings(){
   html += '<div class="card"><h2>Власниця коня</h2>' +
     '<div class="field"><label>Ім\'я (для підпису «внесла: …»)</label><input type="text" id="ownerNameInp" value="' + esc(data.settings.ownerName || '') + '" placeholder="наприклад, Олена"></div>' +
     '<p class="muted">Коли ім\'я вказано, у формах сесії та події з\'являється галочка «Внесла власниця». Такі записи не входять у твої лічильники сесій (Трекер, Місяць, Статистика, Google Календар), а в Трекері малюються контуром.</p></div>';
+
+  html += shareCardHTML();
 
   html += '<div class="card"><h2>Типи роботи</h2>' +
     data.workTypes.map(w => '<div class="set-item"><span class="dot" style="background:' + esc(w.color) + '"></span>' +
@@ -1838,8 +2183,10 @@ function viewSettings(){
 
 function bindSettings(){
   if($('#setSignIn')) $('#setSignIn').onclick = signIn;
+  if($('#ownRefresh')) $('#ownRefresh').onclick = async () => { await refreshRemote(true); toast('Оновлено', 'ok'); };
   if(!$('#addHorse')) return;
   $('#ownerNameInp').oninput = e => { data.settings.ownerName = e.target.value; markDirty(); };
+  bindShare();
   $('#addHorse').onclick = () => nameColorForm('Новий кінь', {color:'#B8A9D4'}, (name, color) => {
     const h = { id: uid(), name, color, archived:false, updatedAt: Date.now() };
     data.horses.push(h);
@@ -2142,7 +2489,7 @@ function awaySync(dates, done){
     added++;
   };
   for(const iso of dates){
-    for(const h of activeHorses()){
+    for(const h of activeHorses().filter(x => !(x.shared && x.shared.fileId))){
       const ex = snap.filter(s => s.horseId === h.id && s.date === iso);
       if(!ex.length) addRest(h.id, iso);
       else {
@@ -2749,6 +3096,9 @@ function bindView(){
 }
 
 document.addEventListener('keydown', e => { if(e.key === 'Escape'){ closeModal(); closeCtx(); } });
+
+document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') refreshRemote(); });
+setInterval(() => { if(document.visibilityState === 'visible') refreshRemote(); }, 60000);
 
 data = normalizeData(defaultData());
 ui.horseId = data.horses[0].id;
