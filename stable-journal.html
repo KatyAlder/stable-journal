@@ -501,6 +501,11 @@ function normalizeData(d){
   (d.clients || []).forEach(c => { if(c.paid === undefined) c.paid = false; });
   if(d.settings.note === undefined) d.settings.note = '';
   if(d.settings.ownerName === undefined) d.settings.ownerName = '';
+  // раніше ім'я власниці було одне на весь додаток — переносимо до коня зі спільним журналом
+  if(d.settings.ownerName){
+    const sh = (d.horses || []).filter(h => h.shared && h.shared.fileId && !h.shared.ownerName);
+    if(sh.length){ sh.forEach(h => { h.shared.ownerName = d.settings.ownerName; h.updatedAt = Date.now(); }); d.settings.ownerName = ''; }
+  }
   if(!d.settings.clientPlanColor) d.settings.clientPlanColor = '#F4D9A6';
   if(d.settings.gcalCalendarId === undefined) d.settings.gcalCalendarId = '';
   if(!Array.isArray(d.plans)) d.plans = [];
@@ -769,7 +774,7 @@ function sharedPart(horseId){
     kind: 'stable-journal-shared', v: 1,
     horse: { id: h.id, name: h.name, color: h.color, archived: !!h.archived, updatedAt: h.updatedAt || 0 },
     workTypes: data.workTypes,
-    settings: { places: data.settings.places, eventCategories: data.settings.eventCategories, ownerName: data.settings.ownerName || '' },
+    settings: { places: data.settings.places, eventCategories: data.settings.eventCategories, ownerName: ownerName(h.id) },
     sessions: data.sessions.filter(s => s.horseId === horseId),
     events: data.events.filter(e => e.horseId === horseId),
     meta: { updatedAt: Date.now(), deleted: Object.assign({}, data.meta.sharedDeleted) },
@@ -905,15 +910,16 @@ async function grantAccess(horseId){
   });
   sh.granted = true; h.updatedAt = Date.now(); markDirty();
 }
-async function shareHorse(horseId, email){
+async function shareHorse(horseId, email, ownerNm){
   const h = horseById(horseId);
   if(mode !== 'drive' || role !== 'main') return toast('Спершу увійдіть через Google', 'error');
   try{
     setSync('saving', 'створюю спільний журнал…');
     const name = 'stable-journal-' + h.name.replace(/[\\/:*?"<>|]/g, '').trim() + '.json';
     const doc = sharedPart(horseId);
+    doc.settings.ownerName = ownerNm || '';
     const created = await driveCreate(doc, name);
-    h.shared = { fileId: created.id, name, email, granted: false, sharedAt: Date.now() }; h.updatedAt = Date.now();
+    h.shared = { fileId: created.id, name, email, ownerName: ownerNm || '', granted: false, sharedAt: Date.now() }; h.updatedAt = Date.now();
     sharedFiles[horseId] = { fileId: created.id, modified: created.modifiedTime, sig: sharedSig(doc) };
     markDirty();                       // зберегти основний файл одразу: записи коня тепер живуть лише в спільному
     await grantAccess(horseId);
@@ -1196,7 +1202,17 @@ const isOwnerRec = r => !!r && r.by === 'owner';
 // «мій» запис у поточній ролі: для власниці — її записи, для ведучої — усі, крім власницьких
 const isMineHere = r => role === 'owner' ? isOwnerRec(r) : !isOwnerRec(r);
 const newBy = () => role === 'owner' ? 'owner' : 'me';
-const ownerName = () => ((data.settings && data.settings.ownerName) || '').trim();
+// ім'я власниці — на рівні коня зі спільним журналом (у власниці — з її файлу)
+function ownerName(horseId){
+  if(role === 'owner') return ((data.settings && data.settings.ownerName) || '').trim();
+  const h = horseById(horseId === undefined ? ui.horseId : horseId);
+  return ((h && h.shared && h.shared.ownerName) || '').trim();
+}
+function horseHasOwner(horseId){
+  if(role === 'owner') return true;
+  const h = horseById(horseId === undefined ? ui.horseId : horseId);
+  return !!(h && h.shared && h.shared.fileId);
+}
 function darken(hex, f){
   const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
   if(!m) return '#999999';
@@ -1205,15 +1221,16 @@ function darken(hex, f){
 }
 function ownColor(r){ return darken((wt(r.workTypeId) || {}).color || '#dddddd', 0.4); }
 function byBadge(r){
-  return isOwnerRec(r) ? ' <span class="by-badge" style="--own:' + (r.workTypeId ? ownColor(r) : '#999999') + '">внесла: ' + esc(ownerName() || 'власниця') + '</span>' : '';
+  return isOwnerRec(r) ? ' <span class="by-badge" style="--own:' + (r.workTypeId ? ownColor(r) : '#999999') + '">внесла: ' + esc(ownerName(r.horseId) || 'власниця') + '</span>' : '';
 }
 function byField(r, idPrefix){
   // галочка — лише для ведучої, якщо вказано ім'я власниці або запис уже її
   if(role === 'owner') return '';
-  if(!ownerName() && !isOwnerRec(r)) return '';
+  const hid = r ? r.horseId : ui.horseId;
+  if(!horseHasOwner(hid) && !isOwnerRec(r)) return '';
   return '<div class="field"><label style="display:flex;gap:8px;align-items:center;cursor:pointer;font-size:14px;color:var(--text);">' +
     '<input type="checkbox" id="' + idPrefix + 'Owner"' + (isOwnerRec(r) ? ' checked' : '') + ' style="width:16px;height:16px;accent-color:var(--primary);">' +
-    'Внесла власниця' + (ownerName() ? ' (' + esc(ownerName()) + ')' : '') + ' — не рахується в моїх сесіях</label></div>';
+    'Внесла власниця' + (ownerName(hid) ? ' (' + esc(ownerName(hid)) + ')' : '') + ' — не рахується в моїх сесіях</label></div>';
 }
 
 /* ---------------- ТРЕКЕР ---------------- */
@@ -1299,7 +1316,7 @@ function viewTracker(){
   html += '<div class="legend">' + data.workTypes.filter(w => !w.hidden).map((w,i) =>
     '<div class="li">' + (i < 9 ? '<span class="num">' + (i+1) + '</span>' : '') +
     '<span class="sw" style="background:' + esc(w.color) + '"></span>' + esc(w.name) + '</div>').join('') +
-    ((ownerName() || sessionsOf(ui.horseId).some(isOwnerRec)) ? '<div class="li"><span class="sw own"></span>самостійно: ' + esc(ownerName() || 'власниця') + '</div>' : '') +
+    ((horseHasOwner(ui.horseId) || sessionsOf(ui.horseId).some(isOwnerRec)) ? '<div class="li"><span class="sw own"></span>самостійно: ' + esc(ownerName() || 'власниця') + '</div>' : '') +
     '</div>';
   html += '<div class="qhint">' + IC.keyboard + 'Швидке введення: наведіть на день і натисніть цифру типу роботи. Повторне натискання прибирає сесію.</div>';
   html += '</div>';
@@ -2081,11 +2098,12 @@ function shareCardHTML(){
   const rows = data.horses.filter(h => !h.clientOnly && !h.archived).map(h => {
     const dot = '<span class="dot" style="background:' + esc(h.color) + '"></span><span class="nm">' + esc(h.name) + '</span>';
     if(h.shared && h.shared.fileId){
-      return '<div class="set-item">' + dot + '<span class="tag">спільний з ' + esc(h.shared.email || '') + (h.shared.granted === false ? ' — доступ не видано' : '') + '</span>' +
-        '<span class="acts">' + (h.shared.granted === false ? '<button class="btn small" data-shgrant="' + h.id + '">Видати доступ</button>' : '') +
+      return '<div class="set-item" style="flex-wrap:wrap;">' + dot + '<span class="tag">спільний з ' + esc(h.shared.email || '') + (h.shared.granted === false ? ' — доступ не видано' : '') + '</span>' +
+        '<span class="acts"><input type="text" data-shown="' + h.id + '" value="' + esc(h.shared.ownerName || '') + '" placeholder="Ім’я власниці" title="Підпис «внесла: …»" style="border:1.5px solid var(--border);border-radius:9px;padding:6px 10px;background:#fff;min-width:0;width:140px;">' + (h.shared.granted === false ? '<button class="btn small" data-shgrant="' + h.id + '">Видати доступ</button>' : '') +
         '<button class="btn small sec" data-shstop="' + h.id + '">Припинити</button></span></div>';
     }
-    return '<div class="set-item" style="flex-wrap:wrap;">' + dot + '<span class="acts" style="flex:1;min-width:230px;">' +
+    return '<div class="set-item" style="flex-wrap:wrap;">' + dot + '<span class="acts" style="flex:1;min-width:230px;flex-wrap:wrap;">' +
+      '<input type="text" data-shname="' + h.id + '" placeholder="Ім’я власниці" style="border:1.5px solid var(--border);border-radius:9px;padding:6px 10px;background:#fff;min-width:0;width:140px;">' +
       '<input type="email" data-shmail="' + h.id + '" placeholder="Google-пошта власниці" style="border:1.5px solid var(--border);border-radius:9px;padding:6px 10px;flex:1;background:#fff;min-width:0;">' +
       '<button class="btn small sec" data-shgo="' + h.id + '">Поділитися</button></span></div>';
   }).join('');
@@ -2100,10 +2118,16 @@ function bindShare(){
   document.querySelectorAll('[data-shgo]').forEach(b => b.onclick = () => {
     const id = b.dataset.shgo, h = horseById(id);
     const email = (document.querySelector('[data-shmail="' + id + '"]').value || '').trim();
+    const nm = (document.querySelector('[data-shname="' + id + '"]').value || '').trim();
     if(!/^\S+@\S+\.\S+$/.test(email)) return toast('Вкажіть пошту власниці', 'error');
     askModal('Поділитися журналом «' + h.name + '»?',
       'Записи коня перейдуть в окремий файл, до якого отримає доступ ' + email + ' (на цю пошту піде запрошення від Google). Власниця побачить і зможе змінювати лише записи цього коня.',
-      'Поділитися', () => shareHorse(id, email));
+      'Поділитися', () => shareHorse(id, email, nm));
+  });
+  document.querySelectorAll('[data-shown]').forEach(inp => inp.oninput = () => {
+    const h = horseById(inp.dataset.shown);
+    if(!h || !h.shared) return;
+    h.shared.ownerName = inp.value.trim(); h.updatedAt = Date.now(); markDirty();
   });
   document.querySelectorAll('[data-shgrant]').forEach(b => b.onclick = async () => {
     try{ await grantAccess(b.dataset.shgrant); toast('Доступ видано', 'ok'); }
@@ -2135,10 +2159,6 @@ function viewSettings(){
       '<button class="iconbtn" data-arh="' + h.id + '" title="' + (h.archived?'розархівувати':'архівувати') + '">' + (h.archived?IC.unarchive:IC.archive) + '</button></span></div>').join('') +
     '<div style="margin-top:10px;"><button class="btn small sec" id="addHorse">+ Додати коня</button></div>' +
     '<p class="muted" style="margin-top:8px;">«Клієнтський» кінь доступний лише в розділі Клієнти — без трекера, щоденника та подій.</p></div>';
-
-  html += '<div class="card"><h2>Власниця коня</h2>' +
-    '<div class="field"><label>Ім\'я (для підпису «внесла: …»)</label><input type="text" id="ownerNameInp" value="' + esc(data.settings.ownerName || '') + '" placeholder="наприклад, Олена"></div>' +
-    '<p class="muted">Коли ім\'я вказано, у формах сесії та події з\'являється галочка «Внесла власниця». Такі записи не входять у твої лічильники сесій (Трекер, Місяць, Статистика, Google Календар), а в Трекері малюються контуром.</p></div>';
 
   html += shareCardHTML();
 
@@ -2185,7 +2205,6 @@ function bindSettings(){
   if($('#setSignIn')) $('#setSignIn').onclick = signIn;
   if($('#ownRefresh')) $('#ownRefresh').onclick = async () => { await refreshRemote(true); toast('Оновлено', 'ok'); };
   if(!$('#addHorse')) return;
-  $('#ownerNameInp').oninput = e => { data.settings.ownerName = e.target.value; markDirty(); };
   bindShare();
   $('#addHorse').onclick = () => nameColorForm('Новий кінь', {color:'#B8A9D4'}, (name, color) => {
     const h = { id: uid(), name, color, archived:false, updatedAt: Date.now() };
@@ -3034,7 +3053,7 @@ function exportXlsx(){
     const sess = data.sessions.map(s => ({
       'Дата': s.date, 'Кінь': (horseById(s.horseId)||{}).name || '', 'Тип роботи': (wt(s.workTypeId)||{}).name || '',
       'Місце': s.place || '', 'Тривалість, хв': s.duration || '', 'Якість': s.quality || '', 'Інтенсивність': s.intensity || '',
-      'Нотатки': s.notes || '', 'Хто вніс': isOwnerRec(s) ? (ownerName() || 'власниця') : '',
+      'Нотатки': s.notes || '', 'Хто вніс': isOwnerRec(s) ? (ownerName(s.horseId) || 'власниця') : '',
     })).sort((a,b) => a['Дата'].localeCompare(b['Дата']));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sess.length ? sess : [{'Дата':''}]), 'Сесії');
     const cls = data.clients.map(c => ({
@@ -3044,7 +3063,7 @@ function exportXlsx(){
     })).sort((a,b) => a['Дата'].localeCompare(b['Дата']));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cls.length ? cls : [{'Дата':''}]), 'Клієнти');
     const evs = data.events.map(e => ({
-      'Дата': e.date, 'Кінь': (horseById(e.horseId)||{}).name || '', 'Категорія': e.category, 'Нотатки': e.notes || '', 'Хто вніс': isOwnerRec(e) ? (ownerName() || 'власниця') : '',
+      'Дата': e.date, 'Кінь': (horseById(e.horseId)||{}).name || '', 'Категорія': e.category, 'Нотатки': e.notes || '', 'Хто вніс': isOwnerRec(e) ? (ownerName(e.horseId) || 'власниця') : '',
     })).sort((a,b) => a['Дата'].localeCompare(b['Дата']));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(evs.length ? evs : [{'Дата':''}]), 'Події');
     XLSX.writeFile(wb, 'stable-journal-' + todayISO() + '.xlsx');
